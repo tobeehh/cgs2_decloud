@@ -4,6 +4,17 @@
  * We do not touch the sensors directly - QingSnow2App owns them and writes a
  * fresh row into `table_host_cache_data` every ~60s. We just tail that table,
  * read-only, via the device's own `sqlite3` binary (v3.21, no -json mode).
+ *
+ * `table_host_cache_data` is QingSnow2App's *upload* cache: on a device that
+ * still has internet access, it gets drained (rows deleted) as soon as a
+ * cloud sync succeeds, so it is empty most of the time. The per-metric
+ * `table_<name>_data` tables (temp/humi/co2e/pm25/pm10/tvoc/noise) are
+ * append-only history logs that are never cleared by the cloud sync, so we
+ * read the latest row from each of those instead - this works whether or
+ * not the device still talks to QingPing's cloud. We still opportunistically
+ * read `table_host_cache_data` for the five-level status fields (Matter
+ * AirQualityEnum); when that cache is empty we fall back to "Good" (0)
+ * rather than block the numeric readings on it.
  */
 
 import { execFile } from "node:child_process";
@@ -12,26 +23,33 @@ import config from "./config.mjs";
 
 const execFileAsync = promisify(execFile);
 
-const COLUMNS = [
-    "temperature", // degC
-    "humidity", // %RH
-    "pm25", // ug/m3
-    "pm10", // ug/m3
-    "co2", // ppm
-    "tvoc", // ppb (Qingping eTVOC)
-    "noise", // dB (no Matter cluster - informational only)
+const METRIC_TABLES = {
+    temperature: "table_temp_data",
+    humidity: "table_humi_data",
+    pm25: "table_pm25_data",
+    pm10: "table_pm10_data",
+    co2: "table_co2e_data",
+    tvoc: "table_tvoc_data",
+    noise: "table_noise_data",
+};
+const METRIC_NAMES = Object.keys(METRIC_TABLES);
+
+const STATUS_COLUMNS = [
     "pm25_status",
     "pm10_status",
     "co2_status",
     "tvoc_status",
     "humidity_status",
     "temperature_status",
-    "timestamp", // unix seconds
 ];
 
 const QUERY =
-    `PRAGMA busy_timeout=3000; SELECT ${COLUMNS.join(",")} ` +
-    `FROM table_host_cache_data ORDER BY _id DESC LIMIT 1;`;
+    "PRAGMA busy_timeout=3000; " +
+    METRIC_NAMES.map(
+        name =>
+            `SELECT '${name}', timeStamp, value FROM ${METRIC_TABLES[name]} ORDER BY timeStamp DESC LIMIT 1;`,
+    ).join(" ") +
+    ` SELECT 'status', ${STATUS_COLUMNS.join(",")} FROM table_host_cache_data ORDER BY _id DESC LIMIT 1;`;
 
 /** Plausibility gates - a value outside the range is dropped (published as null). */
 const RANGES = {
@@ -71,22 +89,31 @@ export async function readLatest() {
         return null;
     }
 
-    const line = stdout.trim().split("\n").pop() ?? "";
-    const parts = line.split("|");
-    if (parts.length < COLUMNS.length) {
-        console.error(`[sensors] unexpected row: ${JSON.stringify(line)}`);
-        return null;
+    const metricTimestamps = {};
+    const row = {};
+    let statusRow = null;
+
+    for (const line of stdout.trim().split("\n")) {
+        if (!line) continue;
+        const parts = line.split("|");
+        const [kind, ...rest] = parts;
+        if (kind === "status") {
+            statusRow = rest;
+        } else if (METRIC_NAMES.includes(kind)) {
+            const [ts, value] = rest;
+            metricTimestamps[kind] = ts === "" || ts === undefined ? null : Number(ts);
+            row[kind] = value === "" || value === undefined ? null : Number(value);
+        }
     }
 
-    const row = {};
-    COLUMNS.forEach((c, i) => {
-        const raw = parts[i];
-        row[c] = raw === "" || raw === undefined ? null : Number(raw);
-    });
-
     const nowS = Math.floor(Date.now() / 1000);
-    const ageS = row.timestamp ? Math.max(0, nowS - row.timestamp) : Number.POSITIVE_INFINITY;
+    const newestTs = Math.max(0, ...Object.values(metricTimestamps).filter(Number.isFinite));
+    const ageS = newestTs ? Math.max(0, nowS - newestTs) : Number.POSITIVE_INFINITY;
     const stale = ageS > config.staleAfterS;
+
+    const statuses = (statusRow ?? STATUS_COLUMNS.map(() => null)).map(v =>
+        v === "" || v === undefined || v === null ? 0 : Number(v),
+    );
 
     const out = {
         temperature: stale ? null : sane("temperature", row.temperature),
@@ -98,14 +125,7 @@ export async function readLatest() {
         noise: stale ? null : sane("noise", row.noise),
         ageS,
         stale,
-        statuses: [
-            row.pm25_status,
-            row.pm10_status,
-            row.co2_status,
-            row.tvoc_status,
-            row.humidity_status,
-            row.temperature_status,
-        ].map(v => (v === null ? 0 : v)),
+        statuses,
     };
     return out;
 }

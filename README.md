@@ -15,6 +15,12 @@ So, if you got one of these for Christmas, do not connect it to the internet, bu
 
 Note: Robert Ying already did an awesome job finding a firmware update vulnerability that could serve as an alternative way of getting a shell. Read about it [here](https://robertying.com/post/qingping-cgs1-home-assistant/). 
 
+> **Fork note:** if your unit's `/proc/cmdline` shows `rootfstype=squashfs`,
+> the rootfs is read-only and some steps below (and in `DEPLOY.md`) won't
+> work as written - see [`CLOUD-CONNECTED-NOTES.md`](CLOUD-CONNECTED-NOTES.md)
+> for the workarounds (boot persistence via `/oem`, reading sensor data on a
+> device that still has internet access, etc.).
+
 # Getting a shell
 
 As far as interfaces go, we have a touch screen and a USB-C port. Connecting to the USB port only begins to charge the device, it doesn't enumerate as anything. 
